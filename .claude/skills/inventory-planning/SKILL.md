@@ -28,9 +28,13 @@ path below is relative to the repository root — run from there.** All logic is
 > frontmatter — a mismatch makes the skill fail to load, silently.
 >
 > The same repo carries `.github/copilot-instructions.md` for VS Code + GitHub Copilot,
-> which cannot read this file. The two are different documents for different consumers —
-> this one is the workflow, that one is the invariants — but they describe one system.
-> **Change a public entry point or an invariant and both need updating.**
+> plus `.github/prompts/ip-*.prompt.md` entry points that send Copilot here. The two
+> documents are different — this one is the workflow, that one is the invariants — but
+> they describe one system. **Change a public entry point or an invariant and both need
+> updating.** Lessons and settled decisions: `docs/assistant-memory.md`.
+>
+> Sample runs: `inventory-plan sample_data --tenant sample` (after `--setup --tenant
+> sample`) — without a tenant the sample batches land in the default store.
 
 ## What this skill produces
 

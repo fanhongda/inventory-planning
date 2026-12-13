@@ -3,7 +3,35 @@
 Distribution-centre inventory planning: ingest messy ERP exports, forecast demand, size
 safety stock, and answer what stock *should* be versus what it is.
 
-## Running it
+**Answer the user in Chinese** unless they write in another language. Code, comments
+and committed docs stay in English.
+
+## Start here
+
+| Need | Go to |
+|---|---|
+| Install / verify the environment | `/ip-setup` → `scripts/setup.ps1` (Windows) or `scripts/setup.sh` |
+| Run a plan on a folder of exports | `/ip-run` |
+| A file routed or mapped wrong; a new ERP export | `/ip-adapt` |
+| Explain a run's outputs | `/ip-interpret` |
+| Catch up on decisions, lessons, open work | `/ip-catchup` → `docs/assistant-memory.md` |
+| The full run workflow, step by step | `.claude/skills/inventory-planning/SKILL.md` (also loads as an Agent Skill) |
+
+The prompt files live in `.github/prompts/`; path-scoped rules in `.github/instructions/`.
+Setup for this whole kit, for a person: `docs/VSCODE_COPILOT_SETUP.md`.
+
+The quickest correct run, from the repo root with `.venv` built:
+
+```
+.venv\Scripts\inventory-plan --setup --tenant prod          # once
+.venv\Scripts\inventory-plan "<folder of exports>" --tenant prod --no-interactive
+```
+
+Use `--tenant sample` with `sample_data/` — without a tenant, sample batches land in the
+default store beside real history. `python -m inventory_planning.explain <file>` says
+why a file routed where it did and changes nothing.
+
+## Running it from Python
 
 ```python
 import sys; sys.path.insert(0, '.')
@@ -57,7 +85,7 @@ against policy, ordering behaviour, replenishment cadence, forward risk, then th
 list — materials to act on, open POs to change, and parameter suggestions.
 
 ```bash
-python3 -m pytest tests/ -q        # 673 tests, all should pass
+python -m pytest tests/ -q        # ~1,800 tests, all should pass
 ```
 
 Production runs **pandas 2.x**; the dev venv here is **pandas 3.x** and `pyproject.toml`
@@ -329,7 +357,8 @@ validator rather than eyeballing contrast.
 
 ## Style
 
-- Python 3.9 compatible, pandas-centric, no new runtime dependencies without a reason.
+- Python ≥ 3.11 (what CI tests; see `pyproject.toml`), pandas-centric, no new runtime
+  dependencies without a reason.
 - Comments explain *why*, especially where a line encodes a domain judgement. Do not
   add comments that restate the code.
 - Empty results keep their full column schema so callers can index them unconditionally;
@@ -338,4 +367,7 @@ validator rather than eyeballing contrast.
 - `.claude/skills/inventory-planning/SKILL.md` is the Claude Code workflow document,
   and the same file VS Code loads as an Agent Skill. If you change a public entry
   point or an invariant above, update it too — it and this file are the two consumers
-  of the same knowledge and drift between them is the failure mode to avoid.
+  of the same knowledge and drift between them is the failure mode to avoid. The
+  `ip-*.prompt.md` files point into it; keep them pointing rather than restating.
+- A lesson learned the hard way goes in `docs/assistant-memory.md` (de-identified);
+  a session's reasoning in `docs/devlog/`. Never real extract data in either.

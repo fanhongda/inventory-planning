@@ -33,14 +33,16 @@ Service level note (see config/stocking_policy.json → service_level_metric):
   IFR: requires solving G(k) = Q*(1-IFR)/σDL — not yet implemented, defaults to CSL
 
 Supplier LT selection:
-  Uses the ordering supplier (from config/supplier_incoterm.json) when available.
-  Falls back to shortest WMA LT if no preferred supplier defined.
+  The supplier used most (`readers.supplier_choice`), the same row the parameters
+  sheet, the open-PO arrival estimates and the policy layer use.
 """
 
 import json
 from pathlib import Path
 import pandas as pd
 import numpy as np
+
+from ..readers.supplier_choice import choose_ordering_supplier
 
 
 class SafetyStockCalculator:
@@ -101,23 +103,16 @@ class SafetyStockCalculator:
         ss_exposure_days, ss_exposure_basis
         """
         # ── Supplier LT selection ─────────────────────────────────────────────
-        # Preferred: use the supplier with the most PO history (by order count) as proxy
-        # for the "ordering supplier". Shortest LT can be an unreliable outlier supplier.
-        # Fallback: shortest WMA LT (original behaviour).
-        if "order_count" in supplier_lt.columns:
-            ordering_lt = (
-                supplier_lt.sort_values("order_count", ascending=False)
-                .groupby("sku")
-                .first()
-                .reset_index()[["sku", "wma_lead_time_days", "lt_std_days"]]
-            )
-        else:
-            ordering_lt = (
-                supplier_lt.sort_values("wma_lead_time_days")
-                .groupby("sku")
-                .first()
-                .reset_index()[["sku", "wma_lead_time_days", "lt_std_days"]]
-            )
+        # The supplier used most, by the one rule every stage shares. This used to
+        # fall back to the *shortest* lead time — the `order_count` it looked for is
+        # never produced — so a spot-buy source at ten days set the safety stock and
+        # reorder point of a SKU bought almost entirely at ten weeks. See `supplier_choice`.
+        ordering_lt = choose_ordering_supplier(supplier_lt)
+        ordering_lt = ordering_lt[[c for c in ("sku", "wma_lead_time_days", "lt_std_days")
+                                   if c in ordering_lt.columns]]
+        for column in ("wma_lead_time_days", "lt_std_days"):
+            if column not in ordering_lt.columns:
+                ordering_lt = ordering_lt.assign(**{column: np.nan})
 
         df = classified_demand.merge(ordering_lt, on="sku", how="left")
 

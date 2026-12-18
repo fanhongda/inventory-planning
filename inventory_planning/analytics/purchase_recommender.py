@@ -507,3 +507,76 @@ class PurchaseRecommender:
             # wanted. Treating all of it as due this cycle is the conservative reading.
             df["backlog_due_qty"] = df["backlog_qty"]
         return df
+
+
+# ── Lead-time agreement ──────────────────────────────────────────────────────────
+#
+# The recommendation is built on the lead time the safety-stock chain carried
+# (`wma_lead_time_days`); the parameters sheet, the Inventory tab and S&IOP show the one
+# the policy layer resolved (`lead_time_days`). When those differ the action a buyer
+# reads was computed on a number they cannot see. A push-out is the expensive way for
+# that to go wrong — it defers stock on a SKU that may be short — so it is withheld
+# rather than printed beside a lead time that contradicts it.
+ACTION_REVIEW_LEAD_TIME = "REVIEW-LEAD-TIME"
+LEAD_TIME_TOLERANCE_REL = 0.10      # rounding and a resolved-vs-measured nudge
+LEAD_TIME_TOLERANCE_ABS_DAYS = 1.0
+
+
+def lead_time_conflicts(recommendations: pd.DataFrame,
+                        attributes: pd.DataFrame) -> pd.DataFrame:
+    """SKUs whose recommendation lead time disagrees with the resolved one."""
+    columns = ["sku", "wma_lead_time_days", "lead_time_days"]
+    if (recommendations is None or attributes is None or not len(recommendations)
+            or "wma_lead_time_days" not in recommendations.columns
+            or "lead_time_days" not in getattr(attributes, "columns", [])):
+        return pd.DataFrame(columns=columns)
+    stated = (attributes[["sku", "lead_time_days"]].dropna(subset=["sku"])
+              .drop_duplicates("sku"))
+    both = recommendations[["sku", "wma_lead_time_days"]].merge(stated, on="sku",
+                                                                how="inner")
+    used = pd.to_numeric(both["wma_lead_time_days"], errors="coerce")
+    shown = pd.to_numeric(both["lead_time_days"], errors="coerce")
+    gap = (used - shown).abs()
+    differs = (
+        used.notna() & shown.notna() & (shown > 0)
+        & (gap > LEAD_TIME_TOLERANCE_ABS_DAYS)
+        & (gap > LEAD_TIME_TOLERANCE_REL * shown)
+    )
+    return both.loc[differs, columns].reset_index(drop=True)
+
+
+def withhold_pushout_on_lead_time_conflict(
+    recommendations: pd.DataFrame, attributes: pd.DataFrame, verbose: bool = True,
+) -> pd.DataFrame:
+    """
+    Replace PUSH-OUT-OPEN-PO with REVIEW-LEAD-TIME where the two lead times disagree.
+
+    Every row gets `lead_time_check` ("ok" or "conflict") so the disagreement is visible
+    on the Purchase sheet whatever the action. Conflicts are printed, not left for a
+    planner to find by comparing two tabs.
+    """
+    if recommendations is None or not len(recommendations):
+        return recommendations
+    conflicts = lead_time_conflicts(recommendations, attributes)
+    out = recommendations.copy()
+    bad = out["sku"].isin(set(conflicts["sku"]))
+    out["lead_time_check"] = np.where(bad, "conflict", "ok")
+    if not bad.any():
+        return out
+
+    pushout = bad & (out["recommended_action"] == "PUSH-OUT-OPEN-PO")
+    out.loc[pushout, "recommended_action"] = ACTION_REVIEW_LEAD_TIME
+    if "pushout_open_po_qty" in out.columns:
+        out.loc[pushout, "pushout_open_po_qty"] = 0.0
+
+    if verbose:
+        print(f"\n  ⚠ LEAD-TIME CONFLICT on {int(bad.sum())} SKU(s): the recommendation "
+              f"was computed on a different lead time from the one the parameters "
+              f"sheet shows. {int(pushout.sum())} push-out(s) withheld as "
+              f"{ACTION_REVIEW_LEAD_TIME}.")
+        for _, row in conflicts.head(10).iterrows():
+            print(f"      {str(row['sku']):<18} used {row['wma_lead_time_days']:.1f}d "
+                  f"vs shown {row['lead_time_days']:.1f}d")
+        if len(conflicts) > 10:
+            print(f"      … and {len(conflicts) - 10} more (lead_time_check = conflict)")
+    return out

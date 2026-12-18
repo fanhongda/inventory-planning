@@ -24,7 +24,9 @@ from .analytics.demand_classifier import DemandClassifier
 from .analytics.safety_stock import SafetyStockCalculator
 from .analytics.inventory_projector import InventoryProjector
 from .analytics.forecaster import Forecaster
-from .analytics.purchase_recommender import PurchaseRecommender
+from .analytics.purchase_recommender import (
+    PurchaseRecommender, withhold_pushout_on_lead_time_conflict,
+)
 from .analytics.sop import SOPWorksheet
 from .analytics.siop import build_siop_plan
 from .analytics.inventory_health import build_inventory_health
@@ -1308,6 +1310,12 @@ class InventoryPlanner:
             realization=realization, parameters=resolved,
             mto_schedule=mto_schedule,
         )
+        # The recommendation and the parameters sheet must be on one lead time. They
+        # are by construction now (`readers.supplier_choice`), but the resolved value
+        # can still move off the measured one — a thin measurement yielding to the
+        # master — and a push-out computed on a lead time nobody can see is withheld.
+        recommendations = withhold_pushout_on_lead_time_conflict(
+            recommendations, attributes)
 
         results = {
             "time_series": ts,

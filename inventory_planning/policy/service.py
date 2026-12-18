@@ -463,6 +463,10 @@ def latest_observed_date(*frames: Optional[pd.DataFrame]) -> tuple:
     ahead, and taking it as "now" would flip the error the other way.
     """
     backward_looking = ("ship_date", "demand_date", "order_date", "invoice_date")
+    # A backward-looking date after today is not an observation — it is a forecast
+    # filed as history, or a typo. Letting it set "now" moved the whole run two years
+    # ahead on an extract that carried forecast months, so it is excluded here too.
+    today = pd.Timestamp(date.today())
     newest: Optional[pd.Timestamp] = None
     for frame in frames:
         if frame is None or len(frame) == 0:
@@ -471,6 +475,9 @@ def latest_observed_date(*frames: Optional[pd.DataFrame]) -> tuple:
             if col not in frame.columns:
                 continue
             series = pd.to_datetime(frame[col], errors="coerce").dropna()
+            if series.dt.tz is not None:
+                series = series.dt.tz_localize(None)
+            series = series[series.dt.normalize() <= today]
             if series.empty:
                 continue
             candidate = series.max()

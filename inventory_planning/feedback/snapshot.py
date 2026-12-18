@@ -33,6 +33,8 @@ from datetime import datetime
 from pathlib import Path
 import pandas as pd
 
+from ..readers.supplier_choice import choose_ordering_supplier
+
 
 class SnapshotSaver:
 
@@ -237,12 +239,7 @@ class SnapshotSaver:
         evidence = {}
         supplier_lt = results.get("supplier_lt")
         if supplier_lt is not None and len(supplier_lt) and "sku" in supplier_lt.columns:
-            sort_col = next((c for c in ("order_count", "sample_count")
-                             if c in supplier_lt.columns), None)
-            chosen = (
-                supplier_lt.sort_values(sort_col, ascending=False)
-                if sort_col else supplier_lt
-            ).groupby("sku", as_index=False).first()
+            chosen = choose_ordering_supplier(supplier_lt)
             for _, row in chosen.iterrows():
                 evidence[row["sku"]] = {
                     "supplier": row.get("supplier"),

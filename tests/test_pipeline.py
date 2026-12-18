@@ -184,7 +184,8 @@ class TestEndToEnd:
         assert len(rec) > 0
         valid_actions = {
             "PURCHASE-REQUEST", "PUSH-OUT-OPEN-PO", "HOLD-OK",
-            "HOLD-EXCESS", "NO-ACTION", "ORDER-FOR-BACKLOG", "EXPEDITE-INBOUND"
+            "HOLD-EXCESS", "NO-ACTION", "ORDER-FOR-BACKLOG", "EXPEDITE-INBOUND",
+            "REVIEW-LEAD-TIME",
         }
         assert set(rec["recommended_action"]).issubset(valid_actions)
 

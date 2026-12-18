@@ -9,6 +9,7 @@ Handles:
 import pandas as pd
 import numpy as np
 from .base_reader import BaseReader
+from .supplier_choice import ordering_lead_time
 
 
 class OpenPOReader(BaseReader):
@@ -61,13 +62,12 @@ class OpenPOReader(BaseReader):
         if missing.sum() == 0:
             return df
 
-        # Build SKU→LT lookup
-        lt_lookup = (
-            supplier_lt.sort_values("wma_lead_time_days")
-            .groupby("sku")["wma_lead_time_days"]
-            .first()
-            .to_dict()
-        )
+        # SKU → lead time of the supplier used most, not the fastest. Taking the
+        # shortest put every undated open PO of a SKU at its spot-buy supplier's ten
+        # days instead of its main supplier's ten weeks, so all of it landed in the
+        # first period and the projection could not see the shortage inside the lead
+        # time.
+        lt_lookup = ordering_lead_time(supplier_lt).to_dict()
         default_lt = supplier_lt["wma_lead_time_days"].median() if len(supplier_lt) else 45
 
         def _estimate(row):

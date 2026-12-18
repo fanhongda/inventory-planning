@@ -22,9 +22,12 @@ from .readers.timeseries_reader import TimeSeriesReader
 from .analytics.backlog_realization import BacklogRealizationEstimator, RealizationResult
 from .analytics.demand_classifier import DemandClassifier
 from .analytics.safety_stock import SafetyStockCalculator
+from .readers.future_dates import drop_future_periods, drop_future_sales
 from .analytics.inventory_projector import InventoryProjector
 from .analytics.forecaster import Forecaster
-from .analytics.purchase_recommender import PurchaseRecommender
+from .analytics.purchase_recommender import (
+    PurchaseRecommender, withhold_pushout_on_lead_time_conflict,
+)
 from .analytics.sop import SOPWorksheet
 from .analytics.siop import build_siop_plan
 from .analytics.inventory_health import build_inventory_health
@@ -981,6 +984,16 @@ class InventoryPlanner:
         print("  INVENTORY PLANNING PIPELINE")
         print("="*60)
 
+        # History dated after today is not history — usually forecast columns exported
+        # beside the actuals. Dropped before anything reads it, including the `as_of`
+        # anchor below, which a future-dated row would otherwise move into the future.
+        sales_df, sales_future = drop_future_sales(sales_df)
+        timeseries_pivot, ts_future = drop_future_periods(
+            timeseries_pivot, source="the uploaded demand matrix")
+        self.future_dated = [r for r in (sales_future, ts_future) if r.dropped]
+        for report in self.future_dated:
+            print(report.summary())
+
         # Step 0: One row per SKU, one "now" for the whole run.
         #
         # The inventory export is one row per SKU x storage location. Planning here is
@@ -1308,6 +1321,12 @@ class InventoryPlanner:
             realization=realization, parameters=resolved,
             mto_schedule=mto_schedule,
         )
+        # The recommendation and the parameters sheet must be on one lead time. They
+        # are by construction now (`readers.supplier_choice`), but the resolved value
+        # can still move off the measured one — a thin measurement yielding to the
+        # master — and a push-out computed on a lead time nobody can see is withheld.
+        recommendations = withhold_pushout_on_lead_time_conflict(
+            recommendations, attributes)
 
         results = {
             "time_series": ts,
@@ -1343,6 +1362,7 @@ class InventoryPlanner:
             # measured unit cost on an extract whose inventory export is quantity-only.
             "po_history": po_history_df,
             "as_of": as_of,
+            "future_dated": self.future_dated,
             "_quality_reports": self._quality_log,
             "gate_reports": self._gate_reports,
             "run_health": self.run_health(),

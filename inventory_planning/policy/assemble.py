@@ -33,6 +33,7 @@ from .crosscheck import (
     SourceResolver,
 )
 from ..readers.po_history_reader import BASIS_PROMISED_PLUS_TRANSIT
+from ..readers.supplier_choice import choose_ordering_supplier
 from .parameters import PlanningParameters
 
 # Planner-set parameters carried through untouched. They are the benchmark the
@@ -93,12 +94,7 @@ def build_sku_attributes(
         # One supplier per SKU: the one actually used most, not the fastest. Picking
         # the shortest lead time flatters the plan with a supplier who may handle a
         # fraction of the volume.
-        sort_col = "order_count" if "order_count" in supplier_lt.columns else "sample_count"
-        chosen = (
-            supplier_lt.sort_values(sort_col, ascending=False)
-            if sort_col in supplier_lt.columns
-            else supplier_lt
-        ).groupby("sku", as_index=False).first()
+        chosen = choose_ordering_supplier(supplier_lt)
 
         # `sample_count` travels with the lead time because a sigma computed from two
         # receipts is not a distribution, and every parameter derived from it inherits

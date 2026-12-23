@@ -270,10 +270,28 @@ class TestForwardRisk:
         assert "URGENT" in set(risk.stockout["sku"])
         assert "FINE" not in set(risk.stockout["sku"])
 
-    def test_backlog_consumes_stock_before_future_demand(self, attributes, stock):
-        backlog = pd.DataFrame({"sku": ["FINE"], "open_qty": [4990.0]})
+    def test_an_order_book_above_the_stock_is_a_stockout(self, attributes, stock):
+        backlog = pd.DataFrame({"sku": ["FINE"], "open_qty": [6000.0]})
         risk = DiagnosticsAnalyzer().forward(attributes, stock, open_so=backlog, as_of=AS_OF)
-        assert "FINE" in set(risk.stockout["sku"])
+        row = risk.stockout.set_index("sku").loc["FINE"]
+        assert row["days_to_stockout"] == 0
+        assert row["qty_at_risk"] == pytest.approx(1000.0)
+
+    def test_the_order_book_is_part_of_the_forecast_not_on_top_of_it(self, attributes, stock):
+        """
+        5,000 on hand, 4,990 on order, 100 a month forecast. Under forecast consumption
+        the order book is the demand until the forecast overtakes it, so nothing runs
+        out inside 180 days. Counting both — the old behaviour — is the additive basis,
+        and only there is it a stockout.
+        """
+        backlog = pd.DataFrame({"sku": ["FINE"], "open_qty": [4990.0]})
+        consumed = DiagnosticsAnalyzer().forward(attributes, stock, open_so=backlog,
+                                                 as_of=AS_OF)
+        assert "FINE" not in set(consumed.stockout["sku"])
+        additive = DiagnosticsAnalyzer().forward(attributes, stock, open_so=backlog,
+                                                 as_of=AS_OF,
+                                                 demand_basis="forecast_plus_backlog")
+        assert "FINE" in set(additive.stockout["sku"])
 
     def test_value_at_risk_is_unserved_demand_not_stock_value(self, attributes, stock):
         risk = DiagnosticsAnalyzer(horizon_days=180).forward(attributes, stock, as_of=AS_OF)

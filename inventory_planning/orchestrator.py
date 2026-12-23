@@ -27,6 +27,7 @@ from .analytics.inventory_projector import InventoryProjector
 from .analytics.forecaster import Forecaster
 from .analytics.purchase_recommender import (
     PurchaseRecommender, withhold_pushout_on_lead_time_conflict,
+    withhold_pushout_on_projected_stockout,
 )
 from .analytics.sop import SOPWorksheet
 from .analytics.siop import build_siop_plan
@@ -490,6 +491,7 @@ class InventoryPlanner:
             open_po=open_po_df, open_so=open_so_df,
             safety_stock=should_be.frame.set_index("sku")["safety_qty"],
             as_of=as_of,
+            demand_basis=self.recommender.demand_basis,
         )
         print()
         print(forward.summary())
@@ -1331,6 +1333,16 @@ class InventoryPlanner:
         # master — and a push-out computed on a lead time nobody can see is withheld.
         recommendations = withhold_pushout_on_lead_time_conflict(
             recommendations, attributes)
+        # And on one timeline. The push-out is a judgement on totals; the KPI review's
+        # stockout and supply-gap sections walk the same SKU a day at a time. Where the
+        # walk runs out before the inbound lands, the two would print opposite advice.
+        from .policy.diagnostics import DiagnosticsAnalyzer
+        timing = DiagnosticsAnalyzer().forward(
+            sku_attributes=attributes, inventory=inventory_df, open_po=open_po_df,
+            open_so=open_so_df, as_of=as_of, demand_basis=self.recommender.demand_basis,
+        )
+        recommendations = withhold_pushout_on_projected_stockout(
+            recommendations, timing.stockout)
 
         results = {
             "time_series": ts,

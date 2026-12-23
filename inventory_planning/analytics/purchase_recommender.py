@@ -580,3 +580,40 @@ def withhold_pushout_on_lead_time_conflict(
         if len(conflicts) > 10:
             print(f"      … and {len(conflicts) - 10} more (lead_time_check = conflict)")
     return out
+
+
+# ── Timing agreement ─────────────────────────────────────────────────────────────
+#
+# A push-out is computed on totals: the position is over the reorder point, so defer the
+# surplus. The forward timeline asks when — and a SKU can be over on the total and empty
+# on the shelf at once, when everything on order is still weeks away while the order
+# book is due now. That is exactly a late catch-up order: short today, long once it
+# lands. Deferring the whole surplus there makes the shortage longer. The right call is
+# usually to pull the first delivery in and push the later ones out, which only a person
+# with the PO dates can make, so the push-out is withheld and the SKU named.
+ACTION_REVIEW_TIMING = "REVIEW-TIMING"
+
+
+def withhold_pushout_on_projected_stockout(
+    recommendations: pd.DataFrame, stockout: pd.DataFrame, verbose: bool = True,
+) -> pd.DataFrame:
+    """Replace PUSH-OUT-OPEN-PO with REVIEW-TIMING where the timeline shows a stockout."""
+    if recommendations is None or not len(recommendations):
+        return recommendations
+    out = recommendations.copy()
+    short = set(stockout["sku"]) if stockout is not None and len(stockout) else set()
+    out["timeline_check"] = np.where(out["sku"].isin(short), "short in lead time", "ok")
+    clash = (out["recommended_action"] == "PUSH-OUT-OPEN-PO") & out["sku"].isin(short)
+    if not clash.any():
+        return out
+    out.loc[clash, "recommended_action"] = ACTION_REVIEW_TIMING
+    if "pushout_open_po_qty" in out.columns:
+        out.loc[clash, "pushout_open_po_qty"] = 0.0
+    if verbose:
+        names = ", ".join(out.loc[clash, "sku"].astype(str).head(8))
+        more = f" … +{int(clash.sum()) - 8}" if clash.sum() > 8 else ""
+        print(f"\n  ⚠ SHORT NOW, LONG LATER on {int(clash.sum())} SKU(s): over the reorder "
+              f"point on paper, but the timeline runs out before the inbound lands. "
+              f"Push-out withheld as {ACTION_REVIEW_TIMING} — pull the first delivery in, "
+              f"push the later ones out: {names}{more}")
+    return out

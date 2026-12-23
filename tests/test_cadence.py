@@ -404,3 +404,30 @@ class TestEachPOLineCountsOnce:
                       "po_date": MONTHS[i].to_timestamp(), "received_qty": 50.0}] * 2
         res = run(pd.DataFrame(rows), sales_history(A=FLAT), attributes("A"))
         assert res.frame.iloc[0]["closing_balance"] == 0
+
+
+class TestALateCatchUpIsNotAPersistentBias:
+    """
+    A report called a SKU "persistent positive bias" when its balance sat level for
+    most of the year and then one large catch-up order closed the window far above
+    the band. The surplus had stood for one month; nothing had had time to pull it back.
+    """
+
+    def test_one_large_order_at_the_end_is_a_late_over_correction(self):
+        po = [100] * 10 + [0, 600]
+        res = run(po_history(A=po), sales_history(A=FLAT), attributes("A"))
+        row = res.frame.iloc[0]
+        assert row["verdict"] == "late_surge"
+        assert row["surplus_months"] < 3
+        assert "Over-corrected late" in res.summary()
+
+    def test_a_catch_up_after_months_behind_is_also_late_not_persistent(self):
+        po = [100] * 4 + [0] * 6 + [0, 1300]
+        res = run(po_history(A=po), sales_history(A=FLAT), attributes("A"))
+        assert res.frame.iloc[0]["verdict"] in ("late_surge", "oscillating")
+        assert res.frame.iloc[0]["verdict"] != "losing_control"
+
+    def test_a_surplus_that_has_stood_for_months_is_still_a_bias(self):
+        po = [100] * 6 + [400] * 6
+        res = run(po_history(A=po), sales_history(A=FLAT), attributes("A"))
+        assert res.frame.iloc[0]["verdict"] == "losing_control"

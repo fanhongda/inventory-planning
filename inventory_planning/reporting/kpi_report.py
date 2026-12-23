@@ -52,6 +52,7 @@ _VERDICT_SHORT = {
     "chasing": "chasing demand",
     "losing_control": "positive bias",
     "oscillating": "over-correcting",
+    "late_surge": "over-correcting (late)",
     "under_ordered": "under-ordered",
     "unearned_frequency": "over-ordering",
 }
@@ -741,6 +742,7 @@ class KPIReport:
                 ("chasing", "Chasing demand", "crit"),
                 ("under_ordered", "Under-ordered", "crit"),
                 ("oscillating", "Over-correcting", "crit"),
+                ("late_surge", "Over-corrected late", "crit"),
                 ("losing_control", "Positive bias", "warn"),
                 ("unearned_frequency", "Over-ordering", "warn"),
             ) if counts.get(key)
@@ -1248,7 +1250,7 @@ class KPIReport:
         # without one. Both come from what is on the shelf against what is on order,
         # so a run that could not project anything forward still has them to report —
         # and the supply gap is the most urgent thing in the run either way.
-        parts.append(self._supply_gaps(recommendations, attributes))
+        parts.append(self._supply_gaps(recommendations, attributes, forward))
 
         if forward is None:
             parts.append("<div class='card'><p class='empty'>No forward projection "
@@ -1429,30 +1431,67 @@ class KPIReport:
         stockout and slow-burn sections sitting directly above it, and a report that
         contradicts itself two sections apart is worse than one that says less.
         """
-        out = [self._materials_to_adjust(recommendations, attributes)]
+        out = [self._materials_to_adjust(recommendations, attributes, forward)]
         out.append(self._pos_to_adjust(open_po, forward, attributes))
         rendered = [p for p in out if p]
         if not rendered:
             return ""
         return "<h3>What to change — the head of the list</h3>" + "".join(rendered)
 
-    def _supply_gaps(self, recommendations, attributes) -> str:
+    def _supply_gaps(self, recommendations, attributes, forward=None) -> str:
         """
         Items whose shelf runs dry before the next delivery lands. First, and loudly.
 
         These do not survive the work list below it, which ranks by the money an action
-        moves — and an expedite moves none. The order is already placed; what is missing
-        is a date, so `suggested_po_qty` is zero, the row values at zero, and all of them
-        sort under everything else and fall off the end of the table. The most urgent
-        thing in the run was the one thing invisible in it.
+        moves — and an expedite moves none. Ranked by how long the shelf is bare rather
+        than by value, because this is a service question before it is a money one.
 
-        Ranked by how long the shelf is bare rather than by value, because this is a
-        service question before it is a money one: the customer waiting on an empty
-        shelf does not care what the part costs. Value is shown, not sorted on.
+        Read off the same timeline as the stockout section, so an item cannot be "out
+        today" there and missing here. It used to come from the planning run's own
+        cover test, which divided stock by the run rate without taking the order book
+        off it: a SKU whose whole shelf was promised to customers read as six weeks of
+        cover in this section and zero days in the one below.
 
-        The ask is not a purchase order. It is a ship date confirmed with the supplier,
-        chased daily, and a price for the air freight if the date will not move.
+        A gap here is one where an order exists and is late — it lands after the shelf
+        empties, or is already past its date. A stockout with nothing on order is a
+        purchase, and the work list carries it.
         """
+        if forward is None or forward.stockout is None:
+            return self._supply_gaps_from_plan(recommendations, attributes)
+        risk = forward.stockout
+        if not len(risk) or "cover" not in risk.columns:
+            return ""
+        gaps = risk[risk["cover"].isin(["too late", "past due"])].copy()
+        if not len(gaps):
+            return ""
+        gaps = self._with_policy(gaps, attributes)
+        gaps = gaps.sort_values(["days_short", "value_at_risk"], ascending=False)
+        late = gaps[gaps["inbound_past_due_qty"] > 0]
+        head = (
+            f"<h3>Supply gap — {len(gaps):,} items run dry before the next delivery</h3>"
+            f"<p class='sub'>The shelf empties before anything arrives"
+            + (f", and on <strong>{len(late):,}</strong> of them supply is already past "
+               f"its committed date" if len(late) else "")
+            + ". The order exists; what is missing is a delivery date. Confirm the ship "
+              "date with the supplier daily and price the air freight — a purchase "
+              "order is not the answer to any of these.</p>"
+        )
+        return head + self._table(
+            "", gaps.head(12),
+            [("sku", "SKU", "sku"), ("stocking_policy", "Policy", "policy"),
+             ("days_to_stockout", "Out on day", "num0"),
+             ("days_short", "Days bare", "num0"),
+             ("inbound_day", "Next arrival (d)", "num0"),
+             ("inbound_past_due_qty", "Past due", "num0"),
+             ("qty_at_risk", "Short", "num0"),
+             ("value_at_risk", "Value at risk", "money")],
+            note="Ranked by how long the shelf is bare, not by value — an empty shelf "
+                 "is a service failure whatever the part costs. Same timeline as the "
+                 "stockout section below.",
+        )
+
+    def _supply_gaps_from_plan(self, recommendations, attributes) -> str:
+        """The planning run's own gap flag — used only when no forward timeline exists."""
         if recommendations is None or not len(recommendations):
             return ""
         if "supply_gap" not in recommendations.columns:
@@ -1491,12 +1530,22 @@ class KPIReport:
                  "call about air freight can be made against it.",
         )
 
-    def _materials_to_adjust(self, recommendations, attributes) -> str:
+    def _materials_to_adjust(self, recommendations, attributes, forward=None) -> str:
         if recommendations is None or not len(recommendations):
             return ""
         df = recommendations.copy()
         if "recommended_action" not in df.columns:
             return ""
+        # A push-out on a SKU the timeline shows running out is the contradiction the
+        # two halves of this section used to print side by side: "push out" in this
+        # table and "pull in — arrives too late" in the next. The planning run now
+        # withholds those itself; this keeps a report built from an older run honest.
+        if forward is not None and len(getattr(forward, "stockout", [])):
+            short = set(forward.stockout["sku"])
+            clash = (df["recommended_action"] == "PUSH-OUT-OPEN-PO") & df["sku"].isin(short)
+            df.loc[clash, "recommended_action"] = "REVIEW-TIMING"
+            if "pushout_open_po_qty" in df.columns:
+                df.loc[clash, "pushout_open_po_qty"] = 0.0
 
         # HOLD is the absence of an action; it is most of the catalogue and belongs in
         # the CSV, not in a work list.
@@ -1534,74 +1583,71 @@ class KPIReport:
         """
         Open PO lines whose timing disagrees with the position they are arriving into.
 
-        Two cases only, both read off the forward risk: an order landing into stock
-        that already has years of cover, and an order landing after the shelf it was
-        meant to fill is empty. Everything else is left alone — a report that proposes
-        touching every PO gets ignored wholesale.
+        Two cases only: an order landing into stock that already has more than a year
+        of cover, and an order landing after the shelf it was meant to fill is empty.
+        Both are read per line off the forward timeline — the same lines, on the same
+        days, that the stockout figure used — so a line called too late here is one the
+        stockout section also treated as too late. It used to be per SKU: every line of
+        a short SKU was "pull in", including the ones landing long after the shortage
+        was over, and a SKU's lines were dated differently here than in the figure.
         """
-        if open_po is None or not len(open_po) or "sku" not in open_po.columns:
+        if forward is None:
             return ""
-        qty_col = next((c for c in ("open_qty", "order_qty") if c in open_po.columns), None)
-        if qty_col is None:
+        lines = getattr(forward, "inbound", None)
+        if lines is None or not len(lines):
             return ""
-
-        slow = forward.slow_burn if forward is not None else pd.DataFrame()
-        risk = forward.stockout if forward is not None else pd.DataFrame()
+        slow = forward.slow_burn if forward.slow_burn is not None else pd.DataFrame()
+        risk = forward.stockout if forward.stockout is not None else pd.DataFrame()
         cover = (slow.set_index("sku")["days_of_cover"] if len(slow) else pd.Series(dtype=float))
-        late = pd.DataFrame()
-        if len(risk) and {"inbound_day", "days_to_stockout"} <= set(risk.columns):
-            late = risk[risk["inbound_day"].notna()
-                        & (risk["inbound_day"] > risk["days_to_stockout"])]
-        late_by_sku = (late.set_index("sku")["days_to_stockout"]
-                       if len(late) else pd.Series(dtype=float))
+        out_on = (risk.set_index("sku")["days_to_stockout"] if len(risk) else pd.Series(dtype=float))
+        back_on = (risk.set_index("sku")["recovers_day"] if len(risk) else pd.Series(dtype=float))
 
-        df = open_po.copy()
-        df["_qty"] = pd.to_numeric(df[qty_col], errors="coerce").fillna(0.0)
-        df = df[df["_qty"] > 0]
-        if df.empty:
-            return ""
-
+        df = lines.copy()
         df["days_of_cover"] = df["sku"].map(cover)
-        df["out_on_day"] = df["sku"].map(late_by_sku)
+        df["out_on_day"] = df["sku"].map(out_on)
+        df["back_on_day"] = df["sku"].map(back_on)
+        # Late is landing while the shelf is bare: after it empties, and no later than
+        # the delivery that restocks it. A line landing after the shortage is already
+        # over is not late for it — pulling it in buys nothing.
+        landing_while_bare = (
+            df["day"].notna() & (df["day"] > df["out_on_day"])
+            & (df["back_on_day"].isna() | (df["day"] <= df["back_on_day"]))
+        )
+        too_late = df["out_on_day"].notna() & ((df["status"] == "past_due") | landing_while_bare)
         df["action"] = np.where(
             df["days_of_cover"].notna(), "Push out or cancel",
-            np.where(df["out_on_day"].notna(), "Pull in — arrives too late", ""),
+            np.where(too_late & (df["status"] == "past_due"), "Chase — past due",
+                     np.where(too_late, "Pull in — arrives too late", "")),
         )
         df = df[df["action"] != ""]
         if df.empty:
             return ""
 
-        value = None
-        for col in ("open_amount", "line_value"):
-            if col in df.columns:
-                value = pd.to_numeric(df[col], errors="coerce")
-                break
-        if value is None and "unit_cost" in df.columns:
-            value = df["_qty"] * pd.to_numeric(df["unit_cost"], errors="coerce")
-        df["po_value"] = value.fillna(0.0) if value is not None else 0.0
-
-        eta = next((c for c in ("committed_delivery", "estimated_delivery", "eta")
-                    if c in df.columns), None)
-        if eta:
-            df["eta"] = pd.to_datetime(df[eta], errors="coerce").dt.date
+        unit = None
+        if attributes is not None and "unit_cost" in getattr(attributes, "columns", []):
+            unit = df["sku"].map(attributes.drop_duplicates("sku").set_index("sku")["unit_cost"])
+        df["po_value"] = (df["qty"] * pd.to_numeric(unit, errors="coerce")).fillna(0.0) \
+            if unit is not None else 0.0
+        as_of = pd.Timestamp(forward.as_of)
+        df["eta"] = [
+            (as_of + pd.Timedelta(days=float(d))).date() if pd.notna(d) else "—"
+            for d in df["day"]
+        ]
         df = self._with_policy(df, attributes)
         df = df.sort_values("po_value", ascending=False).head(12)
-
-        cols = [("po_number", "PO", "text"), ("sku", "SKU", "sku"),
-                ("stocking_policy", "Policy", "policy"), ("action", "Action", "text"),
-                ("_qty", "Open qty", "num0"), ("po_value", "Value", "money")]
-        if "eta" in df.columns:
-            cols.append(("eta", "ETA", "text"))
-        cols.append(("days_of_cover", "Days of cover", "cover"))
 
         return self._table(
             "Open POs to change",
             df,
-            cols,
+            [("po_number", "PO", "text"), ("sku", "SKU", "sku"),
+             ("stocking_policy", "Policy", "policy"), ("action", "Action", "text"),
+             ("qty", "Open qty", "num0"), ("po_value", "Value", "money"),
+             ("eta", "ETA", "text"), ("out_on_day", "SKU out on day", "num0"),
+             ("days_of_cover", "Days of cover", "cover")],
             note="Push out or cancel where the stock it lands in already has more than "
-                 "a year of cover; pull in where the SKU runs out before this order "
-                 "arrives. Read off the same forward projection as the two sections "
-                 "above, so the three cannot disagree.",
+                 "a year of cover; pull in where the line lands after the SKU runs out; "
+                 "chase where it is already past its date. Line by line, off the same "
+                 "timeline as the stockout and supply-gap sections.",
             empty="No open PO needs its timing changed.",
         )
 
@@ -1898,25 +1944,26 @@ class KPIReport:
                    f"<span>▲ within 45 days</span></div>"
                    f"<div class='item'><span class='swatch' style='background:var(--series-1)'></span>"
                    f"<span>· later in horizon</span></div></div>"
-                   f"<div class='callout'>Value at risk is the <strong>demand</strong> that would "
-                   f"go unserved, not the value of the stock — a stockout costs sales, not "
-                   f"inventory.</div></div>")
+                   f"<div class='callout'>Value at risk is the <strong>demand</strong> that "
+                   f"cannot be served on time — the deepest shortfall before an order placed "
+                   f"today could land — not the value of the stock. A stockout costs sales, "
+                   f"not inventory.</div></div>")
 
         display = risk.head(12).copy()
-        display["cover"] = np.where(
-            display["inbound_day"].isna(), "none",
-            np.where(display["inbound_day"] > display["days_to_stockout"],
-                     "too late", "covered"),
-        )
         out.append(self._table(
             "Detail",
             display,
-            [("sku", "SKU", "sku"), ("days_to_stockout", "Days to out", "num0"),
-             ("on_hand", "On hand", "num0"), ("backlog", "Backlog", "num0"),
-             ("inbound_qty", "Inbound", "num0"), ("inbound_day", "Arrives day", "num0"),
+            [("sku", "SKU", "sku"), ("days_to_stockout", "Out on day", "num0"),
+             ("days_short", "Days bare", "num0"),
+             ("on_hand", "On hand", "num0"), ("backlog", "Order book", "num0"),
+             ("inbound_qty", "Inbound", "num0"), ("inbound_day", "First arrival", "num0"),
+             ("recovers_day", "Back in stock", "num0"),
              ("cover", "PO cover", "chip"), ("value_at_risk", "Value at risk", "money")],
-            note="'PO cover' is 'too late' when the inbound receipt lands after the shelf is "
-                 "already empty — the PO exists but does not prevent the stockout.",
+            note="Walked a day at a time across each SKU's lead time: the order book is "
+                 "spent by due date as part of demand, and every PO counts from the day "
+                 "it lands. 'Too late' means the first delivery lands after the shelf is "
+                 "empty; 'past due' means supply is overdue and not counted until it "
+                 "arrives.",
         ))
         return "".join(out)
 

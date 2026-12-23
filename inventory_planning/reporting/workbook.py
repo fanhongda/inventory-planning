@@ -89,6 +89,7 @@ LEAD_COLUMNS: Dict[str, Sequence[Tuple[str, Optional[str]]]] = {
         ("forecast_next_period", QTY), ("backlog_due_qty", QTY),
         ("days_to_next_arrival", DAYS), ("supply_gap", QTY), ("supply_gap_days", DAYS),
         ("wma_lead_time_days", DAYS), ("lead_time_check", None),
+        ("timeline_check", None),
     ],
     "Inventory": [
         ("sku", None), ("description", None), ("product_family", None),

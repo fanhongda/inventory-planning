@@ -103,6 +103,8 @@ VERDICTS = {
     "losing_control": "Persistent positive bias — nothing pulls orders back to the run rate",
     "unearned_frequency": "Balanced, but bought far more often than the cadence needs",
     "under_ordered": "Fewer orders than the cadence allows, and behind on volume",
+    "late_surge": "Over-corrected late — level or behind most of the window, then a "
+                  "catch-up past the run rate",
 }
 
 
@@ -214,7 +216,8 @@ class CadenceResult:
             f"cumulative PO minus sales back to ~zero on the cadence's own order count"
         )
 
-        for name in ("chasing", "losing_control", "oscillating", "under_ordered"):
+        for name in ("chasing", "losing_control", "oscillating", "late_surge",
+                     "under_ordered"):
             rows = self.verdict(name)
             if not len(rows):
                 continue
@@ -252,6 +255,10 @@ class CadenceResult:
                      f"worst {row['max_deficit']:,.0f} units short")
         elif row["verdict"] == "losing_control":
             shape = (f"{row['surplus_months']:.0f}/{row['months']:.0f} months long, "
+                     f"closing {row['closing_balance']:+,.0f} units "
+                     f"({row['imbalance_pct']:+.0%} of demand)")
+        elif row["verdict"] == "late_surge":
+            shape = (f"long only in the last {row['surplus_months']:.0f} month(s), "
                      f"closing {row['closing_balance']:+,.0f} units "
                      f"({row['imbalance_pct']:+.0%} of demand)")
         elif row["verdict"] == "oscillating":
@@ -551,6 +558,7 @@ class CadenceAnalyzer:
             "surplus_months": above.sum(axis=1),
             "longest_deficit_run": _longest_run(below),
             "longest_surplus_run": _longest_run(above),
+            "ends_in_surplus": above[:, -1] if above.shape[1] else np.zeros(len(skus), bool),
             "max_deficit": np.maximum(-cum.min(axis=1), 0.0),
             "max_surplus": np.maximum(cum.max(axis=1), 0.0),
             "tolerance_qty": tol,
@@ -610,8 +618,22 @@ class CadenceAnalyzer:
         # the report fills with arithmetic rather than findings.
         over_band = frame["closing_balance"] > frame["tolerance_qty"]
         under_band = frame["closing_balance"] < -frame["tolerance_qty"]
+        # "Persistent" has to mean the surplus persisted. A closing balance far above
+        # the band says only where the window ended; on its own it filed a SKU that sat
+        # level or short for ten months and then placed one large catch-up order as
+        # "nothing pulls orders back to the run rate" — the opposite of what happened.
+        # The share counts only once the surplus has stood for the same run of months.
         persistent_surplus = (
-            (surplus_run >= BIAS_RUN_MONTHS) | ((share > BIAS_SHARE) & over_band)
+            (surplus_run >= BIAS_RUN_MONTHS)
+            | ((share > BIAS_SHARE) & over_band
+               & (frame["surplus_months"] >= BIAS_RUN_MONTHS))
+        )
+        # The case that used to be misfiled: well over the band at the close, but long
+        # for fewer months than make a bias — a correction landing at the end of the
+        # window. It is an over-correction, caught before it has had time to swing back.
+        late_surge = (
+            frame["ends_in_surplus"].astype(bool) & over_band & (share > BIAS_SHARE)
+            & ~persistent_surplus
         )
         balanced = (
             frame["closing_balance"].abs() <= frame["tolerance_qty"]
@@ -629,6 +651,7 @@ class CadenceAnalyzer:
             persistent_deficit & under_band
             & (frame["orders_vs_expected"] < 1 / CADENCE_TOLERANCE)
         ] = "under_ordered"
+        verdict[late_surge] = "late_surge"
         verdict[
             (deficit_run >= PERSISTENT_RUN_MONTHS) & (surplus_run >= PERSISTENT_RUN_MONTHS)
         ] = "oscillating"

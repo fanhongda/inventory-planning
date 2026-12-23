@@ -37,6 +37,8 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from . import timeline
+
 # A SKU is chronically air-freighted above this share of its recent orders.
 CHRONIC_AIR_THRESHOLD = 0.30
 # Coefficient of variation of order size above which lot sizing looks unmanaged.
@@ -120,6 +122,10 @@ class ForwardRisk:
     slow_burn: pd.DataFrame
     horizon_days: int
     as_of: date
+    # Every open PO line with the day it lands, as the timeline used it. The report's
+    # "Open POs to change" reads this, so a line it calls too late is a line the
+    # stockout figure above it also treated as too late.
+    inbound: pd.DataFrame = None
 
     @property
     def value_at_risk(self) -> float:
@@ -321,6 +327,7 @@ class DiagnosticsAnalyzer:
         open_so: pd.DataFrame = None,
         safety_stock: pd.Series = None,
         as_of: date = None,
+        demand_basis: str = timeline.DEMAND_BASIS_CONSUMPTION,
     ) -> ForwardRisk:
         as_of = as_of or date.today()
         df = sku_attributes.copy()
@@ -333,7 +340,6 @@ class DiagnosticsAnalyzer:
 
         inbound_qty = self._sum_by_sku(open_po, "open_qty")
         df["inbound_qty"] = df["sku"].map(inbound_qty).fillna(0.0)
-        df["inbound_day"] = df["sku"].map(self._first_arrival(open_po, as_of))
 
         df["daily_demand"] = pd.to_numeric(df["demand_mean"], errors="coerce").fillna(0.0) / 30.0
         # Each SKU's own window. Where no lead time resolved, the analyzer's horizon
@@ -346,14 +352,21 @@ class DiagnosticsAnalyzer:
         ss = df["sku"].map(safety_stock).fillna(0.0) if safety_stock is not None else 0.0
         df["safety_stock"] = ss
 
-        # Backlog consumes stock before any future demand does.
+        # Shown beside the timeline and used by slow burn: what is free once the order
+        # book has been served. The stockout figure does not use it — it walks the
+        # order book by due date instead.
         df["available_now"] = (df["on_hand"] - df["backlog"]).clip(lower=0)
 
+        lead_by_sku = dict(zip(df["sku"], df["horizon_days"]))
+        inbound = timeline.inbound_lines(open_po, as_of, lead_by_sku)
+        book = timeline.backlog_lines(open_so, as_of)
+
         return ForwardRisk(
-            stockout=self._stockout(df),
+            stockout=self._stockout(df, inbound, book, demand_basis),
             slow_burn=self._slow_burn(df),
             horizon_days=self.horizon_days,
             as_of=as_of,
+            inbound=inbound,
         )
 
     # Empty results keep the full schema so callers can index them unconditionally.
@@ -361,61 +374,56 @@ class DiagnosticsAnalyzer:
     # report" into a crash at exactly the moment the pipeline is working correctly.
     _STOCKOUT_COLS = ["sku", "days_to_stockout", "horizon_days", "on_hand", "backlog",
                       "available_now", "inbound_qty", "inbound_day", "daily_demand",
-                      "qty_at_risk", "value_at_risk"]
+                      "qty_at_risk", "value_at_risk", "days_short", "recovers_day",
+                      "inbound_past_due_qty", "inbound_undated_qty", "cover"]
     _SLOW_BURN_COLS = ["sku", "days_of_cover", "available_now", "stock_value",
                        "inbound_qty", "daily_demand"]
 
-    def _stockout(self, df: pd.DataFrame) -> pd.DataFrame:
+    def _stockout(self, df: pd.DataFrame, inbound: pd.DataFrame = None,
+                  book: pd.DataFrame = None,
+                  demand_basis: str = timeline.DEMAND_BASIS_CONSUMPTION) -> pd.DataFrame:
         """
-        The demand each SKU will fail to serve before an order placed today can land.
+        The demand each SKU cannot serve on time before an order placed today can land.
 
-        Three things decide the number, and each used to be wrong in the direction of
-        a larger one:
+        Read off `policy.timeline`, which walks each SKU a day at a time. What decides
+        the number:
 
         **The window is the SKU's lead time, not a fixed horizon.** A shortfall inside
         it cannot be closed by buying now — that is the exposure. One beyond it is a
-        purchase not yet placed, which the recommendations exist to place. A flat 180
-        days counted half a year of unbought demand as lost on every item, and on an
-        extract with no open orders that is simply half a year of demand.
+        purchase not yet placed, which the recommendations exist to place.
 
         **A sale is lost at an empty shelf, not at the safety level.** Safety stock is
-        held to be spent on exactly this — demand above forecast, supply later than
-        promised. Starting the clock where the safety stock begins counted every unit
-        it would serve as unserved. The planning gap measured against safety stock is
-        the S&IOP sheet's, and is a different question.
+        held to be spent on exactly this.
 
-        **An item held to order has nothing to run out of.** A non-stocking SKU has no
-        shelf by policy; projecting its demand against zero stock reports a stock-out
-        for every one of them, every run.
+        **An item held to order has nothing to run out of.** Non-stocking SKUs are left
+        out.
 
-        Inbound POs postpone the date only if they arrive before it; a PO landing after
-        the stockout does not prevent the stockout, it just shortens it.
+        **The order book is demand, not a second helping of it.** It is spent by due
+        date and combined with the forecast per `demand_basis`; taking it off the shelf
+        and then counting the whole forecast too lost the same sale twice.
+
+        **Every PO counts from the day it lands.** One arriving after the shelf empties
+        ends the shortage on that day; it no longer counts for nothing. A past-due PO
+        is not counted as stock — whether it comes is the question — and is reported
+        as the reason to chase.
+
+        The value is the deepest shortfall inside the window, at unit cost.
         """
-        work = df[df["daily_demand"] > 0].copy()
+        work = df[(df["daily_demand"] > 0) | (df["backlog"] > 0)].copy()
         if "stocking_class" in work.columns:
             work = work[~work["stocking_class"].astype(str).str.lower().eq("non-stocking")]
         if work.empty:
             return pd.DataFrame(columns=self._STOCKOUT_COLS)
 
-        usable = work["available_now"].clip(lower=0)
-        work["days_to_stockout"] = np.floor(usable / work["daily_demand"])
+        inbound = inbound if inbound is not None else timeline.inbound_lines(None, date.today())
+        book = book if book is not None else timeline.backlog_lines(None, date.today())
+        walked = timeline.project(work, inbound, book, demand_basis)
+        work = work.merge(walked, on="sku", how="left")
 
-        arrives_in_time = (
-            work["inbound_day"].notna() & (work["inbound_day"] <= work["days_to_stockout"])
-        )
-        with_inbound = (usable + work["inbound_qty"]) / work["daily_demand"]
-        work["days_to_stockout"] = np.where(
-            arrives_in_time, np.floor(with_inbound), work["days_to_stockout"]
-        )
-
-        at_risk = work[work["days_to_stockout"] < work["horizon_days"]].copy()
+        at_risk = work[work["qty_short"] > 0].copy()
         if at_risk.empty:
             return pd.DataFrame(columns=self._STOCKOUT_COLS)
-
-        # Value exposed is the demand that would go unserved over the rest of the
-        # window, not the value of the stock — a stockout costs sales, not inventory.
-        unserved_days = (at_risk["horizon_days"] - at_risk["days_to_stockout"]).clip(lower=0)
-        at_risk["qty_at_risk"] = unserved_days * at_risk["daily_demand"]
+        at_risk["qty_at_risk"] = at_risk["qty_short"]
         at_risk["value_at_risk"] = at_risk["qty_at_risk"] * at_risk["unit_cost"]
 
         cols = list(self._STOCKOUT_COLS)
@@ -456,18 +464,3 @@ class DiagnosticsAnalyzer:
             .groupby("sku")[col].sum().to_dict()
         )
 
-    @staticmethod
-    def _first_arrival(open_po: Optional[pd.DataFrame], as_of: date) -> Dict[str, float]:
-        """Days from now until each SKU's earliest inbound receipt."""
-        if open_po is None or len(open_po) == 0 or "sku" not in open_po.columns:
-            return {}
-        date_col = next((c for c in ("committed_delivery", "estimated_delivery", "eta")
-                         if c in open_po.columns), None)
-        if date_col is None:
-            return {}
-        dates = pd.to_datetime(open_po[date_col], errors="coerce")
-        days = (dates - pd.Timestamp(as_of)).dt.days
-        return (
-            pd.DataFrame({"sku": open_po["sku"], "days": days})
-            .dropna().groupby("sku")["days"].min().clip(lower=0).to_dict()
-        )

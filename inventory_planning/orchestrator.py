@@ -474,6 +474,10 @@ class InventoryPlanner:
         ).analyze(
             po_history=po_history_df,
             sales_history=sales_df,
+            # Orders placed but not yet received are still orders. Without them the
+            # balance misses the last lead time of buying and reads every long-lead
+            # item as under-ordered.
+            open_po=open_po_df,
             sku_attributes=attributes,
             parameters=getattr(params, "frame", None),
             as_of=as_of,

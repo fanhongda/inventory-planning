@@ -8,7 +8,8 @@ erratic ones. CV is blind to timing, blind to direction, and blind to whether th
 orders were needed at all.
 
 What this module measures instead is the **cumulative flow balance**: month by month,
-what was ordered minus what was sold, accumulated across the window.
+what was ordered minus what was sold, accumulated across the window. "Ordered" is
+every PO placed in the month, received or still open.
 
     net_m  = po_qty_m − sales_qty_m
     cum_m  = Σ net_1..m
@@ -294,6 +295,7 @@ class CadenceAnalyzer:
         po_history: pd.DataFrame,
         sales_history: pd.DataFrame = None,
         demand_pivot: pd.DataFrame = None,
+        open_po: pd.DataFrame = None,
         sku_attributes: pd.DataFrame = None,
         parameters: pd.DataFrame = None,
         as_of: date = None,
@@ -305,7 +307,7 @@ class CadenceAnalyzer:
                               as_of, self.tolerance_months, notes)
 
         months = self._window(as_of)
-        po_qty, orders = self._po_monthly(po_history, months, notes)
+        po_qty, orders = self._po_monthly(po_history, months, notes, open_po=open_po)
         if po_qty is None:
             notes.append("No purchase history with dated quantities — cadence needs both sides.")
             return empty
@@ -367,27 +369,41 @@ class CadenceAnalyzer:
         end = pd.Period(as_of, freq="M")
         return pd.period_range(end=end, periods=self.window_months, freq="M")
 
-    def _po_monthly(self, po_history: pd.DataFrame, months: pd.PeriodIndex, notes: List[str]):
-        """Ordered quantity by month, plus the distinct order count behind it."""
-        if po_history is None or not len(po_history) or "sku" not in po_history.columns:
-            return None, None
-        qty_col = next((c for c in ("po_qty", "order_qty", "received_qty")
-                        if c in po_history.columns), None)
-        if qty_col is None or "po_date" not in po_history.columns:
+    def _po_monthly(self, po_history: pd.DataFrame, months: pd.PeriodIndex,
+                    notes: List[str], open_po: pd.DataFrame = None):
+        """
+        Ordered quantity by month, plus the distinct order count behind it.
+
+        "Ordered" means every order placed in the window, received or not. PO history
+        is received and closed lines only, so on its own it leaves out exactly the
+        orders whose goods are still on the way — the last lead time's worth of
+        buying. A large catch-up order still in transit fell outside the balance, so
+        a planner who had over-bought read as one who had under-bought, and on an
+        item with a six-month lead time the balance was negative almost by
+        construction. Open POs are therefore added on their order date.
+
+        Each PO line counts once. A line partly received is in both extracts, and a
+        line received in several deliveries repeats its line-level ordered quantity on
+        every receipt row; summing either way counts one decision two or three times.
+        """
+        frames = []
+        hist = self._po_lines(po_history, "po_date", ("po_qty", "order_qty", "received_qty"),
+                              "purchase history", notes)
+        if hist is not None:
+            frames.append(hist)
+        open_lines = self._po_lines(open_po, "order_date", ("order_qty", "po_qty", "open_qty"),
+                                    "open PO", notes)
+        if open_lines is not None:
+            if hist is not None and open_lines["line_key"].notna().any():
+                # A line already in the history is counted there, at its full ordered
+                # quantity; its open remainder is not a second order.
+                seen = set(hist["line_key"].dropna())
+                open_lines = open_lines[~open_lines["line_key"].isin(seen)]
+            frames.append(open_lines)
+        if not frames:
             return None, None
 
-        df = pd.DataFrame({
-            "sku": po_history["sku"],
-            "qty": pd.to_numeric(po_history[qty_col], errors="coerce").fillna(0.0),
-            "stamp": pd.to_datetime(po_history["po_date"], errors="coerce"),
-        })
-        # A PO number groups the lines a planner raised in one act. Without one, each
-        # line counts as an order, which over-states the effort on multi-line POs.
-        df["order_id"] = (po_history["po_number"].astype("string")
-                          if "po_number" in po_history.columns
-                          else pd.Series(np.arange(len(po_history)), index=po_history.index).astype("string"))
-
-        _note_undated(df, notes, "purchase", "po_date")
+        df = pd.concat(frames, ignore_index=True)
         df = df.dropna(subset=["stamp"])
         df["month"] = df["stamp"].dt.to_period("M")
         df = df[df["month"].isin(months)]
@@ -397,6 +413,56 @@ class CadenceAnalyzer:
         qty = self._pivot(df, "qty", months)
         orders = df.groupby("sku")["order_id"].nunique()
         return qty, orders
+
+    @staticmethod
+    def _po_lines(frame: pd.DataFrame, date_col: str, qty_cols: Sequence[str],
+                  side: str, notes: List[str]) -> Optional[pd.DataFrame]:
+        """One row per PO line: sku, qty, stamp, order_id, line_key."""
+        if frame is None or not len(frame) or "sku" not in frame.columns:
+            return None
+        qty_col = next((c for c in qty_cols if c in frame.columns), None)
+        if qty_col is None or date_col not in frame.columns:
+            return None
+
+        df = pd.DataFrame({
+            "sku": frame["sku"],
+            "qty": pd.to_numeric(frame[qty_col], errors="coerce").fillna(0.0),
+            "stamp": pd.to_datetime(frame[date_col], errors="coerce"),
+        })
+        # A PO number groups the lines a planner raised in one act. Without one, each
+        # line counts as an order, which over-states the effort on multi-line POs.
+        if "po_number" in frame.columns:
+            df["order_id"] = frame["po_number"].astype("string")
+        else:
+            prefix = "open-" if side == "open PO" else "hist-"
+            df["order_id"] = pd.Series(
+                [f"{prefix}{i}" for i in range(len(frame))], index=frame.index
+            ).astype("string")
+
+        # The line identity, where the extract carries one. Without a line number two
+        # lines of one PO for the same SKU are indistinguishable from one line repeated,
+        # so nothing is collapsed.
+        if {"po_number", "po_line_number"} <= set(frame.columns):
+            df["line_key"] = (frame["po_number"].astype("string") + "|"
+                              + frame["po_line_number"].astype("string") + "|"
+                              + frame["sku"].astype("string"))
+            df.loc[frame["po_number"].isna() | frame["po_line_number"].isna(),
+                   "line_key"] = pd.NA
+        else:
+            df["line_key"] = pd.Series(pd.NA, index=frame.index, dtype="string")
+
+        _note_undated(df, notes, side, date_col)
+
+        # A line-level ordered quantity repeats on each receipt of that line: keep it
+        # once. A received quantity is per receipt and genuinely adds up.
+        if qty_col != "received_qty" and df["line_key"].notna().any():
+            keyed = df[df["line_key"].notna()]
+            first = (keyed.sort_values("stamp", na_position="last")
+                     .groupby("line_key", as_index=False)
+                     .agg(sku=("sku", "first"), qty=("qty", "max"),
+                          stamp=("stamp", "first"), order_id=("order_id", "first")))
+            df = pd.concat([first, df[df["line_key"].isna()]], ignore_index=True)
+        return df
 
     def _demand_monthly(self, sales_history, demand_pivot, months: pd.PeriodIndex, notes: List[str]):
         """

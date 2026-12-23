@@ -748,7 +748,8 @@ class KPIReport:
 
         out = [
             "<h3>Replenishment cadence — did buying keep pace with selling</h3>",
-            f"<p class='sub'>Monthly PO quantity minus sales quantity, accumulated across "
+            f"<p class='sub'>Monthly PO quantity (received and still open, by order "
+            f"date) minus sales quantity, accumulated across "
             f"{cadence.window_months} months. A curve that returns to zero means the two run "
             f"rates match — a stronger result than any single month's accuracy, because errors "
             f"that cancel are errors the inventory never had to carry. "

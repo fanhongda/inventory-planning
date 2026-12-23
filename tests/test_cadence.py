@@ -293,3 +293,114 @@ class TestRankingAndCoverage:
             sku_attributes=attributes("A"), as_of=AS_OF,
         )
         assert res.frame.iloc[0]["verdict"] == "controlled"
+
+
+# ── Orders still on the way are still orders ─────────────────────────────────
+#
+# PO history is received and closed lines. An order placed inside the window whose goods
+# have not arrived is in the open-PO extract only, and leaving it out reads every
+# long-lead item as under-ordered: a large catch-up order still in transit dropped out
+# and turned an over-buy into what read as a deficit.
+
+
+def open_po(**series_by_sku) -> pd.DataFrame:
+    """Open PO lines, one per non-zero month, dated by order_date."""
+    rows = []
+    for sku, monthly in series_by_sku.items():
+        for i, (month, qty) in enumerate(zip(MONTHS, monthly)):
+            if qty:
+                rows.append({
+                    "sku": sku,
+                    "po_number": f"{sku}-OPEN-{i:02d}",
+                    "po_line_number": 10,
+                    "order_date": month.to_timestamp() + pd.Timedelta(days=5),
+                    "order_qty": float(qty),
+                    "open_qty": float(qty),
+                })
+    return pd.DataFrame(rows)
+
+
+def run_with_open(po, sales, open_lines, attrs=None, review_days=30.0):
+    return CadenceAnalyzer().analyze(
+        po_history=po, sales_history=sales, open_po=open_lines, sku_attributes=attrs,
+        as_of=AS_OF, default_review_days=review_days,
+    )
+
+
+class TestOrdersNotYetReceivedCount:
+
+    # Bought in step with demand every month, but the last three months' orders are
+    # still in transit on a long lead time.
+    RECEIVED = [100] * 9 + [0, 0, 0]
+    IN_TRANSIT = [0] * 9 + [100, 100, 100]
+
+    def test_without_open_po_a_long_lead_item_reads_as_behind(self):
+        res = run(po_history(A=self.RECEIVED), sales_history(A=FLAT), attributes("A"))
+        assert res.frame.iloc[0]["closing_balance"] == -300
+
+    def test_with_open_po_the_balance_closes(self):
+        res = run_with_open(po_history(A=self.RECEIVED), sales_history(A=FLAT),
+                            open_po(A=self.IN_TRANSIT), attributes("A"))
+        row = res.frame.iloc[0]
+        assert row["closing_balance"] == 0
+        assert row["order_count"] == 12
+        assert row["verdict"] == "controlled"
+
+    def test_a_catch_up_order_on_the_way_is_a_surplus_not_a_deficit(self):
+        """Behind most of the year, then one large order not yet received."""
+        received = [40] * 9 + [0, 0, 0]
+        catch_up = [0] * 10 + [1200, 0]
+        before = run(po_history(A=received), sales_history(A=FLAT), attributes("A"))
+        after = run_with_open(po_history(A=received), sales_history(A=FLAT),
+                              open_po(A=catch_up), attributes("A"))
+        assert before.frame.iloc[0]["closing_balance"] < 0
+        assert after.frame.iloc[0]["closing_balance"] == 40 * 9 + 1200 - 1200
+        assert after.frame.iloc[0]["verdict"] == "oscillating"
+
+    def test_open_orders_outside_the_window_are_ignored(self):
+        old = open_po(A=FLAT)
+        old["order_date"] = old["order_date"] - pd.DateOffset(years=2)
+        res = run_with_open(po_history(A=FLAT), sales_history(A=FLAT), old, attributes("A"))
+        assert res.frame.iloc[0]["closing_balance"] == 0
+
+
+class TestEachPOLineCountsOnce:
+
+    def _line(self, month_index, qty, **extra):
+        return {"sku": "A", "po_number": f"P{month_index:02d}", "po_line_number": 10,
+                "po_date": MONTHS[month_index].to_timestamp() + pd.Timedelta(days=3),
+                "po_qty": float(qty), **extra}
+
+    def test_a_line_received_in_several_deliveries_counts_its_order_once(self):
+        rows = [self._line(i, 100, receive_date=MONTHS[i].to_timestamp()) for i in range(12)]
+        # Month 0's line arrived in three deliveries; each receipt row repeats po_qty.
+        rows += [self._line(0, 100, receive_date=MONTHS[1].to_timestamp()),
+                 self._line(0, 100, receive_date=MONTHS[2].to_timestamp())]
+        res = run(pd.DataFrame(rows), sales_history(A=FLAT), attributes("A"))
+        assert res.frame.iloc[0]["closing_balance"] == 0
+        assert res.frame.iloc[0]["order_count"] == 12
+
+    def test_a_partly_received_line_is_not_counted_again_from_the_open_po(self):
+        hist = pd.DataFrame([self._line(i, 100) for i in range(12)])
+        # Month 11's line: 40 received (in history at its full 100), 60 still open.
+        still_open = pd.DataFrame([{
+            "sku": "A", "po_number": "P11", "po_line_number": 10,
+            "order_date": MONTHS[11].to_timestamp() + pd.Timedelta(days=3),
+            "order_qty": 100.0, "open_qty": 60.0,
+        }])
+        res = run_with_open(hist, sales_history(A=FLAT), still_open, attributes("A"))
+        assert res.frame.iloc[0]["closing_balance"] == 0
+
+    def test_two_lines_of_one_po_for_one_sku_both_count(self):
+        rows = [self._line(i, 100) for i in range(12)]
+        rows.append(self._line(5, 50, po_line_number=20))
+        res = run(pd.DataFrame(rows), sales_history(A=FLAT), attributes("A"))
+        assert res.frame.iloc[0]["closing_balance"] == 50
+
+    def test_received_quantities_add_up(self):
+        rows = []
+        for i in range(12):
+            rows += [{"sku": "A", "po_number": f"P{i:02d}", "po_line_number": 10,
+                      "po_date": MONTHS[i].to_timestamp(), "received_qty": 50.0}] * 2
+        res = run(pd.DataFrame(rows), sales_history(A=FLAT), attributes("A"))
+        assert res.frame.iloc[0]["closing_balance"] == 0
